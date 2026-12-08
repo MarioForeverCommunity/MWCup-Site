@@ -70,10 +70,10 @@
             class="table-row"
           >
             <td>
-              <span class="player-code" v-if="file.playerCode !== file.playerName">{{ file.playerCode || '-' }}</span>
-              <span class="player-name-text">{{ file.playerName || '-' }}</span>
+              <span class="player-code" v-if="file.playerCode !== file.playerName"><template v-for="(part, partIndex) in highlightParts(file.playerCode)" :key="partIndex"><mark v-if="part.highlight" class="search-highlight">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+              <span class="player-name-text"><template v-for="(part, partIndex) in highlightParts(file.playerName || '-')" :key="partIndex"><mark v-if="part.highlight" class="search-highlight">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
             </td>
-            <td class="filename">{{ file.name }}</td>
+            <td class="filename"><template v-for="(part, partIndex) in highlightParts(file.name)" :key="partIndex"><mark v-if="part.highlight" class="search-highlight">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></td>
             <td>{{ file.year || '-' }}</td>
             <td>{{ getRefinedRoundType(file) }}</td>
             <td>{{ file.groupCode ? getGroupDisplayName(file.groupCode) : '-' }}</td>
@@ -131,6 +131,21 @@ const searched = ref(false)
 
 // 缓存的 YAML 数据
 let yamlData: MWCupYamlDoc | null = null
+
+interface HighlightPart {
+  text: string
+  highlight: boolean
+}
+
+// 引号包裹（且内容非空）时为精确匹配，高亮时去掉引号
+const isExactKeyword = computed(() => {
+  const keyword = searchKeyword.value.trim()
+  return keyword.length > 2 && keyword.startsWith('"') && keyword.endsWith('"')
+})
+const processedKeyword = computed(() => {
+  const keyword = searchKeyword.value.trim()
+  return isExactKeyword.value ? keyword.slice(1, -1) : keyword
+})
 
 // 当前选中届次的音乐包文件名（无则为空，不显示下载按钮）
 const currentMusicPackName = computed(() => {
@@ -261,6 +276,35 @@ function onRoundChange() {
   }
 }
 
+/**
+ * 将文本按搜索关键词拆分为普通片段与高亮片段（不区分大小写）
+ */
+function highlightParts(text: string | null | undefined): HighlightPart[] {
+  const source = text || ''
+  const keyword = processedKeyword.value
+  if (!keyword) return [{ text: source, highlight: false }]
+
+  const lowerSource = source.toLowerCase()
+  const lowerKeyword = keyword.toLowerCase()
+  const parts: HighlightPart[] = []
+  let cursor = 0
+  let index = lowerSource.indexOf(lowerKeyword)
+
+  while (index !== -1) {
+    if (index > cursor) {
+      parts.push({ text: source.slice(cursor, index), highlight: false })
+    }
+    parts.push({ text: source.slice(index, index + keyword.length), highlight: true })
+    cursor = index + keyword.length
+    index = lowerSource.indexOf(lowerKeyword, cursor)
+  }
+
+  if (cursor < source.length) {
+    parts.push({ text: source.slice(cursor), highlight: false })
+  }
+  return parts.length > 0 ? parts : [{ text: source, highlight: false }]
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes === 0) return '0 B'
   const k = 1024
@@ -389,31 +433,22 @@ function getRefinedRoundType(file: LevelFile): string {
   return roundName;
 }
 
-// 防抖定时器
+// 防抖定时器与请求序号（避免旧请求覆盖新结果）
 let searchDebounceTimer: number | null = null
+let searchRequestId = 0
 
-// 自动搜索：监听所有筛选项和关键词变化
-watch([selectedYear, selectedRound, searchKeyword], ([year, , keyword]) => {
-  // 没有任何条件时清空
-  if (!year && !keyword) {
-    searchResults.value = [];
-    searched.value = false;
-    return;
-  }
+// 自动搜索：监听所有筛选项和关键词变化；无筛选时加载全部关卡
+watch([selectedYear, selectedRound, searchKeyword], () => {
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
   searchDebounceTimer = window.setTimeout(() => {
     searchBySelectorAndKeyword();
   }, 200);
-});
+}, { immediate: true });
 
 function searchBySelectorAndKeyword() {
-  // 允许未选届次时关键词全局搜索
-  const keyword = searchKeyword.value.trim();
-  if (!selectedYear.value && !keyword) {
-    searchResults.value = [];
-    searched.value = false;
-    return;
-  }
+  const requestId = ++searchRequestId;
+  const keyword = processedKeyword.value;
+  const isExact = isExactKeyword.value;
   loading.value = true;
   error.value = '';
   searchResults.value = [];
@@ -423,6 +458,7 @@ function searchBySelectorAndKeyword() {
     fetchLevelFilesFromLocal(),
     loadUserData()
   ]).then(async ([files, users]) => {
+    if (requestId !== searchRequestId) return;
     let results = files;
     // 先按筛选条件过滤（如果有）
     if (selectedYear.value) {
@@ -434,19 +470,17 @@ function searchBySelectorAndKeyword() {
     }
     // 再按关键词过滤（如果有）
     if (keyword) {
-      const isExact = keyword.startsWith('"') && keyword.endsWith('"');
-      const processedKeyword = isExact ? keyword.slice(1, -1) : keyword;
-      const lowerKeyword = processedKeyword.toLowerCase();
+      const lowerKeyword = keyword.toLowerCase();
       results = results.filter(file => {
         if (isExact) {
           return (file.name && file.name.toLowerCase() === lowerKeyword) ||
                  (file.playerCode && file.playerCode.toLowerCase() === lowerKeyword) ||
-                 matchPlayerName(file.playerName, processedKeyword, users, true);
+                 matchPlayerName(file.playerName, keyword, users, true);
         } else {
           return (
             (file.name && file.name.toLowerCase().includes(lowerKeyword)) ||
             (file.playerCode && file.playerCode.toLowerCase().includes(lowerKeyword)) ||
-            matchPlayerName(file.playerName, processedKeyword, users, false)
+            matchPlayerName(file.playerName, keyword, users, false)
           );
         }
       });
@@ -567,10 +601,12 @@ function searchBySelectorAndKeyword() {
         }
       }
     }
+    if (requestId !== searchRequestId) return;
     searchResults.value = results;
     searched.value = true;
     loading.value = false;
   }).catch(err => {
+    if (requestId !== searchRequestId) return;
     error.value = err instanceof Error ? err.message : '未知错误';
     loading.value = false;
   });
@@ -623,6 +659,14 @@ function searchBySelectorAndKeyword() {
 .filename {
   font-weight: 500;
   color: var(--text-primary);
+}
+
+.search-highlight {
+  background-color: #ffe58f;
+  color: #1f1f1f;
+  padding: 0 1px;
+  border-radius: 2px;
+  font-weight: 600;
 }
 
 .complete {
