@@ -58,6 +58,7 @@
             <th>年份</th>
             <th>轮次</th>
             <th>分组</th>
+            <th>MW 版本</th>
             <th>文件时间</th>
             <th>文件大小</th>
             <th>操作</th>
@@ -77,6 +78,7 @@
             <td>{{ file.year || '-' }}</td>
             <td>{{ getRefinedRoundType(file) }}</td>
             <td>{{ file.groupCode ? getGroupDisplayName(file.groupCode) : '-' }}</td>
+            <td>{{ file.mwVersion || '-' }}</td>
             <td>{{ formatDate(file.mtime) }}</td>
             <td class="file-size">{{ formatFileSize(file.size) }}</td>
             <td class="actions">

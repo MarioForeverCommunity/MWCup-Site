@@ -23,6 +23,8 @@ export interface LevelFile {
   isMultiLevel?: boolean;      // 是否是多关卡文件的一部分
   multiLevelFolder?: MultiLevelFolder | null; // 多关卡文件夹信息
   subject?: string | null;     // 题目名称
+  mwVersion?: string | null;   // MW/SMWP 版本显示值
+  mwVersionSource?: 'yaml' | 'file' | 'file-fallback' | 'mw44' | null; // 版本来源
 }
 
 let levelFilesCache: LevelFile[] | null = null;

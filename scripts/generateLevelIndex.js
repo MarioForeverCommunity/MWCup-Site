@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { load, YAML11_SCHEMA } from 'js-yaml';
 import { fileURLToPath } from 'url';
 
@@ -10,7 +11,11 @@ const levelsDir = path.join(__dirname, '../public/data/levels');
 const yamlPath = path.join(__dirname, '../public/data/mwcup.yaml');
 const specialLevelsPath = path.join(__dirname, '../public/data/specialLevels.json');
 const levelSubjectsPath = path.join(__dirname, '../public/data/levelSubjects.json');
+const indexPath = path.join(levelsDir, 'index.json');
+const forceVersionRead = process.argv.includes('--force') || process.argv.includes('--force-version-read');
 const output = [];
+let versionReadCount = 0;
+let versionCacheHitCount = 0;
 
 // 加载 YAML 数据
 let mwcupData = null;
@@ -43,6 +48,24 @@ try {
 } catch (error) {
   console.error('Failed to load level subjects data:', error);
   process.exit(1);
+}
+
+// 加载已有索引，复用首次生成时读取到的关卡内部版本，避免重复读取关卡文件
+let existingIndexByPath = new Map();
+try {
+  if (fs.existsSync(indexPath)) {
+    const existingIndex = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    if (Array.isArray(existingIndex)) {
+      existingIndexByPath = new Map(
+        existingIndex
+          .filter(entry => entry && entry.path)
+          .map(entry => [entry.path, entry])
+      );
+      console.log(`Loaded existing level index with ${existingIndex.length} entries`);
+    }
+  }
+} catch (error) {
+  console.warn('Failed to load existing level index for version cache:', error.message);
 }
 
 /**
@@ -368,6 +391,13 @@ function walk(dir, relativePath = '', parentFolderPlayerCode = null, parentFolde
           const refinedRoundType = refineRoundType(playerInfo?.roundType || roundType, playerInfo?.roundKey, year ? parseInt(year) : null);
           // 获取题目代号
           const subject = getSubject(year, refinedRoundType, playerInfo?.matchedCode || playerCode);
+          // 获取 MW 版本；范围/多版本字段才会读取关卡文件内部版本
+          const mwVersion = resolveMwVersion(
+            year,
+            playerInfo?.roundKey || null,
+            fullPath,
+            existingIndexByPath.get(fileRelativePath)
+          );
 
           const levelFile = {
             name: file.name,
@@ -382,6 +412,8 @@ function walk(dir, relativePath = '', parentFolderPlayerCode = null, parentFolde
             roundKey: playerInfo?.roundKey || null,
             groupCode: playerInfo?.groupCode || null,
             subject: subject,
+            mwVersion: mwVersion.value,
+            mwVersionSource: mwVersion.source,
             // 是否找到了完整的选手信息
             hasPlayerInfo: !!playerInfo,
             // 标记是否来自多关卡题文件夹或是多关卡文件类型
@@ -649,6 +681,110 @@ function refineRoundType(roundType, roundKey, year) {
   return roundType;
 }
 
+/**
+ * 获取某届次某轮次的 SMWP 版本配置；轮次未配置时回退到赛季级配置
+ */
+function getSmwpVersionFromYaml(year, roundKey) {
+  const yearKey = year ? String(year) : null;
+  const season = yearKey ? mwcupData?.season?.[yearKey] : null;
+  if (!season) return null;
+
+  let raw = season.smwp_version ?? null;
+  if (roundKey && season.rounds) {
+    for (const [configKey, roundData] of Object.entries(season.rounds)) {
+      const keys = configKey.split(',').map(key => key.trim());
+      if (keys.includes(roundKey)) {
+        if (roundData.smwp_version !== undefined) {
+          raw = roundData.smwp_version;
+        }
+        break;
+      }
+    }
+  }
+  return raw;
+}
+
+/**
+ * 带加号（范围版本）或数组（多版本）需要读取关卡文件确认实际版本
+ */
+function shouldReadVersionFromLevel(raw) {
+  if (Array.isArray(raw)) return true;
+  return typeof raw === 'string' && raw.includes('+');
+}
+
+/**
+ * 将 YAML 版本值格式化为 1.7.8 这类形式
+ */
+function formatSmwpVersion(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) return formatSmwpVersion(raw[0]);
+  const value = String(raw).trim().replace(/^v/i, '').replace(/\+$/, '').trim();
+  return value || null;
+}
+
+/**
+ * 不写入关卡文件，仅读取 gzip 压缩包或纯文本中的 version=1708 字段
+ */
+function readVersionFromLevelFile(fullPath) {
+  try {
+    const buffer = fs.readFileSync(fullPath);
+    const isGzip = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
+    const content = isGzip
+      ? zlib.gunzipSync(buffer).toString('latin1')
+      : buffer.toString('latin1');
+    const match = content.match(/(?:^|[\r\n])version=(\d{4})[ \t]*(?=\r?\n|$)/i);
+    if (!match) return null;
+
+    const code = match[1];
+    const major = code[0];
+    const minor = code[1];
+    const patch = parseInt(code.slice(2), 10);
+    if (!major || !minor || Number.isNaN(patch)) return null;
+    return `${major}.${minor}.${patch}`;
+  } catch (error) {
+    console.warn(`Failed to read version from level file ${fullPath}:`, error.message);
+    return null;
+  }
+}
+
+/**
+ * 计算关卡的 MW 版本显示值及其来源
+ */
+function resolveMwVersion(year, roundKey, fullPath, existingEntry) {
+  const numericYear = year ? parseInt(year, 10) : null;
+  if (numericYear !== null && numericYear <= 2016) {
+    return { value: 'MW 4.4', source: 'mw44' };
+  }
+
+  const raw = getSmwpVersionFromYaml(year, roundKey);
+  if (!shouldReadVersionFromLevel(raw)) {
+    const formatted = formatSmwpVersion(raw);
+    return formatted
+      ? { value: `SMWP v${formatted}`, source: 'yaml' }
+      : { value: null, source: null };
+  }
+
+  // 首次生成时读取并写入索引；后续除非强制，否则直接复用索引中的结果
+  // file-fallback 表示已读过文件但内部没有 version 字段，同样不再重复读取
+  const cachedFromFile = existingEntry?.mwVersionSource === 'file' ||
+    existingEntry?.mwVersionSource === 'file-fallback';
+  if (!forceVersionRead && cachedFromFile && existingEntry.mwVersion) {
+    versionCacheHitCount++;
+    return { value: existingEntry.mwVersion, source: existingEntry.mwVersionSource };
+  }
+
+  versionReadCount++;
+  const version = readVersionFromLevelFile(fullPath);
+  if (version) {
+    return { value: `SMWP v${version}`, source: 'file' };
+  }
+
+  const formatted = formatSmwpVersion(raw);
+  return formatted
+    ? { value: `SMWP v${formatted}`, source: 'file-fallback' }
+    : { value: null, source: 'file-fallback' };
+}
+
 try {
   if (!fs.existsSync(levelsDir)) {
     console.error('Levels directory not found:', levelsDir);
@@ -657,10 +793,10 @@ try {
 
   walk(levelsDir);
 
-  const indexPath = path.join(levelsDir, 'index.json');
   fs.writeFileSync(indexPath, JSON.stringify(output, null, 2), 'utf-8');
 
   console.log(`Level index generated with ${output.length} files.`);
+  console.log(`Level versions read from files: ${versionReadCount}, reused from index: ${versionCacheHitCount}.`);
   console.log('Index saved to:', indexPath);
 } catch (error) {
   console.error('Error generating level index:', error);
