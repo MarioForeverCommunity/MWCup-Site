@@ -351,6 +351,26 @@ function findPlayerInRound(playersData, playerCode) {
   return null;
 }
 
+// 个别多关卡文件夹的源文件是压缩包，解压出的关卡文件保留了错误的时间戳
+// （如 2003 年）。这类文件夹改用随包保存的压缩包本身的更新时间。压缩包与
+// 关卡文件同放 levels/ 下（该目录被 .gitignore，压缩包不进版本库）。
+const MTIME_OVERRIDES = [
+  {
+    folder: '2013年第二届/小组赛第三轮/A3-a big war（更正版本）',
+    archive: 'A3-a big war（更正版本）.zip',
+  },
+];
+
+function resolveMtime(relativePath, stat) {
+  for (const rule of MTIME_OVERRIDES) {
+    if (!relativePath.startsWith(`${rule.folder}/`)) continue;
+    const archivePath = path.join(levelsDir, rule.folder, rule.archive);
+    if (!fs.existsSync(archivePath)) continue;
+    return fs.statSync(archivePath).mtime.toISOString();
+  }
+  return stat.mtime.toISOString();
+}
+
 function walk(dir, relativePath = '', parentFolderPlayerCode = null, parentFolderInfo = null) {
   const files = fs.readdirSync(dir, { withFileTypes: true });
   for (const file of files) {
@@ -402,7 +422,7 @@ function walk(dir, relativePath = '', parentFolderPlayerCode = null, parentFolde
           const levelFile = {
             name: file.name,
             path: fileRelativePath,
-            mtime: stat.mtime.toISOString(),
+            mtime: resolveMtime(fileRelativePath, stat),
             size: stat.size,
             playerCode: playerInfo?.matchedCode || playerCode,
             // 新增的关联信息
